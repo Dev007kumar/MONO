@@ -18,38 +18,191 @@ import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
+data class InstancePingResult(
+    val isOnline: Boolean,
+    val latencyMs: Int? = null,
+    val errorReason: String? = null
+)
+
 class MonochromeHiFiClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
-        .callTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(7, TimeUnit.SECONDS)
+        .readTimeout(9, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 ) {
-    private val userAgent = "MonochromeAndroid/1.0 (https://github.com/monochrome-music/monochrome)"
+    private val browserUserAgent =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private val originHeader = "https://monochrome.tf"
 
-    suspend fun pingInstance(baseUrl: String): Pair<Boolean, Int?> = withContext(Dispatchers.IO) {
+    private fun buildApiRequest(url: String): Request = Request.Builder()
+        .url(url)
+        .header("User-Agent", browserUserAgent)
+        .header("Accept", "application/json, text/plain, */*")
+        .header("Origin", originHeader)
+        .header("Referer", "$originHeader/")
+        .get()
+        .build()
+
+    suspend fun pingInstance(baseUrl: String): InstancePingResult = withContext(Dispatchers.IO) {
         val cleanBase = baseUrl.trim().trimEnd('/')
-        if (cleanBase.isBlank()) return@withContext false to null
+        if (cleanBase.isBlank()) {
+            return@withContext InstancePingResult(false, null, "Empty URL")
+        }
+
+        val isAudius = cleanBase.lowercase().let {
+            it.contains("audius") || it.contains("discoveryprovider") || it.contains("cultur3stake")
+        }
+
+        // Probe the exact protocol endpoint for Audius vs Monochrome HiFi instances
+        val probeUrls = if (isAudius) {
+            listOf("$cleanBase/v1/tracks/trending?limit=1&app_name=Monochrome", "$cleanBase/")
+        } else {
+            listOf("$cleanBase/search/?s=test", "$cleanBase/")
+        }
+        var lastError = "Unreachable"
+
+        for (probeUrl in probeUrls) {
+            val start = System.currentTimeMillis()
+            val result = runCatching {
+                httpClient.newCall(buildApiRequest(probeUrl)).execute().use { response ->
+                    val elapsed = (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
+                    val code = response.code
+                    val body = response.body?.string().orEmpty().trim()
+                    val isJson = body.startsWith("{") || body.startsWith("[")
+                    when {
+                        response.isSuccessful && isJson -> {
+                            InstancePingResult(true, elapsed, null)
+                        }
+                        code == 403 || code == 401 -> {
+                            InstancePingResult(false, null, "HTTP $code (Blocked)")
+                        }
+                        code == 429 -> {
+                            InstancePingResult(false, null, "HTTP 429 (Rate Limited)")
+                        }
+                        response.isSuccessful && body.contains("<html", ignoreCase = true) -> {
+                            InstancePingResult(false, null, "HTML/Cloudflare Page")
+                        }
+                        else -> {
+                            InstancePingResult(false, null, "HTTP $code")
+                        }
+                    }
+                }
+            }.getOrElse { ex ->
+                val msg = when (ex) {
+                    is java.net.UnknownHostException -> "DNS Not Found"
+                    is java.net.SocketTimeoutException -> "Timed Out"
+                    is javax.net.ssl.SSLException -> "SSL Error"
+                    is java.net.ConnectException -> "Connection Refused"
+                    else -> ex.javaClass.simpleName.take(18)
+                }
+                InstancePingResult(false, null, msg)
+            }
+
+            if (result.isOnline) return@withContext result
+            lastError = result.errorReason ?: lastError
+            // Don't retry second probe if host DNS doesn't exist or timed out
+            if (lastError == "DNS Not Found" || lastError == "Timed Out" || lastError == "Connection Refused") {
+                break
+            }
+        }
+        InstancePingResult(false, null, lastError)
+    }
+
+    suspend fun pingCoreUrl(url: String): InstancePingResult = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
-        val request = Request.Builder()
-            .url("$cleanBase/search/?s=daft")
-            .header("User-Agent", userAgent)
-            .header("Accept", "application/json")
-            .get()
-            .build()
         runCatching {
-            httpClient.newCall(request).execute().use { response ->
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", browserUserAgent)
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { response ->
                 val elapsed = (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
-                val body = response.body?.string().orEmpty().trim()
-                val isJson = body.startsWith("{") || body.startsWith("[")
-                if (response.isSuccessful && isJson) {
-                    true to elapsed
+                if (response.isSuccessful) {
+                    InstancePingResult(true, elapsed, null)
                 } else {
-                    false to null
+                    InstancePingResult(false, null, "HTTP ${response.code}")
                 }
             }
-        }.getOrElse { false to null }
+        }.getOrElse { ex ->
+            val reason = when (ex) {
+                is java.net.UnknownHostException -> "Offline / DNS"
+                is java.net.SocketTimeoutException -> "Timed Out"
+                else -> "Error"
+            }
+            InstancePingResult(false, null, reason)
+        }
+    }
+
+    /**
+     * Fetches the latest community HiFi API URLs directly from the monochrome-music/monochrome
+     * GitHub repository (public/instances.json and INSTANCES.md).
+     */
+    suspend fun fetchCommunityInstancesFromGitHub(): List<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val discovered = linkedMapOf<String, String>()
+        val urlRegex = Regex("""https?://[a-zA-Z0-9.-]+(?::\d+)?(?:/[a-zA-Z0-9._~/-]*)?""")
+        val ignoredHosts = setOf(
+            "github.com", "raw.githubusercontent.com", "avatars.githubusercontent.com",
+            "monochrome.st", "monochrome.tf", "discord.gg", "discord.com",
+            "t.me", "ko-fi.com", "lrclib.net", "tidal.com", "qobuz.com",
+            "statuspage.io", "shields.io", "img.shields.io"
+        )
+
+        val candidateSources = listOf(
+            "https://raw.githubusercontent.com/monochrome-music/monochrome/main/public/instances.json",
+            "https://raw.githubusercontent.com/monochrome-music/monochrome/main/instances.json",
+            "https://raw.githubusercontent.com/monochrome-music/monochrome/main/INSTANCES.md"
+        )
+
+        for (sourceUrl in candidateSources) {
+            runCatching {
+                val req = Request.Builder()
+                    .url(sourceUrl)
+                    .header("User-Agent", browserUserAgent)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val body = resp.body?.string().orEmpty()
+                    if (body.isBlank()) return@use
+
+                    // Parse JSON arrays/objects if JSON
+                    if (body.trimStart().startsWith("{") || body.trimStart().startsWith("[")) {
+                        extractUrlsFromText(body, urlRegex, ignoredHosts, discovered)
+                    } else {
+                        extractUrlsFromText(body, urlRegex, ignoredHosts, discovered)
+                    }
+                }
+            }
+        }
+        discovered.entries.map { (url, label) -> label to url }
+    }
+
+    private fun extractUrlsFromText(
+        text: String,
+        urlRegex: Regex,
+        ignoredHosts: Set<String>,
+        out: MutableMap<String, String>
+    ) {
+        urlRegex.findAll(text).forEach { match ->
+            val clean = match.value.trimEnd('/', ')', ']', ',', '"', '\'', '.', '`')
+            val host = runCatching { java.net.URI(clean).host?.lowercase() }.getOrNull() ?: return@forEach
+            if (host.isBlank() || ignoredHosts.any { host == it || host.endsWith(".$it") }) return@forEach
+            if (clean.endsWith(".png") || clean.endsWith(".svg") || clean.endsWith(".jpg") || clean.endsWith(".md")) {
+                return@forEach
+            }
+            if (!out.containsKey(clean)) {
+                val niceName = host
+                    .removePrefix("api.")
+                    .split('.')
+                    .take(2)
+                    .joinToString(" ") { part -> part.replaceFirstChar { it.uppercase() } }
+                out[clean] = niceName
+            }
+        }
     }
 
     suspend fun search(
@@ -119,13 +272,28 @@ class MonochromeHiFiClient(
         val candidates = if (autoFailover) enabled else enabled.take(1)
         val cleanId = rawTrackId.removePrefix("hifi_")
 
+        // Try requested quality first, then gracefully downgrade quality tier on the same HiFi node
+        // so full-length lossless/high tracks always resolve instead of falling back to 30s previews.
+        val qualityCascade = when (quality) {
+            AudioQuality.HI_RES_LOSSLESS -> listOf(
+                AudioQuality.HI_RES_LOSSLESS,
+                AudioQuality.LOSSLESS,
+                AudioQuality.HIGH
+            )
+            AudioQuality.LOSSLESS -> listOf(AudioQuality.LOSSLESS, AudioQuality.HIGH)
+            AudioQuality.HIGH -> listOf(AudioQuality.HIGH, AudioQuality.LOW)
+            AudioQuality.LOW -> listOf(AudioQuality.LOW)
+        }
+
         for (instance in candidates) {
             val base = instance.baseUrl.trim().trimEnd('/')
-            val json = executeJsonGet("$base/track/?id=$cleanId&quality=${quality.apiValue}")
-                ?: continue
-            val resolution = parseStreamManifest(json, instance.name, quality)
-            if (resolution != null && resolution.streamUrl.startsWith("http")) {
-                return@withContext resolution
+            for (tier in qualityCascade) {
+                val json = executeJsonGet("$base/track/?id=$cleanId&quality=${tier.apiValue}")
+                    ?: break // Instance unreachable -> move to next instance immediately
+                val resolution = parseStreamManifest(json, instance.name, tier)
+                if (resolution != null && (resolution.streamUrl.startsWith("http") || !resolution.dashManifestXml.isNullOrBlank())) {
+                    return@withContext resolution
+                }
             }
         }
         null
@@ -151,12 +319,7 @@ class MonochromeHiFiClient(
     }
 
     private fun executeJsonGet(url: String): JSONObject? {
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", userAgent)
-            .header("Accept", "application/json")
-            .get()
-            .build()
+        val request = buildApiRequest(url)
         return runCatching {
             httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) return@use null
@@ -193,21 +356,22 @@ class MonochromeHiFiClient(
             )
         }
 
-        // Standard v2 Tidal BTS Base64 JSON manifest
+        // Standard v2 Tidal BTS Base64 JSON manifest OR DASH XML MPD manifest
         val manifestB64 = dataObj.optString("manifest")
+        val manifestMime = dataObj.optString("manifestMimeType")
         if (manifestB64.isNotBlank()) {
             val decoded = runCatching {
                 String(Base64.decode(manifestB64, Base64.DEFAULT), Charsets.UTF_8)
             }.getOrNull() ?: return null
 
             val trimmed = decoded.trim()
+            val qualityStr = dataObj.optString("audioQuality").ifBlank { requestedQuality.apiValue }
             if (trimmed.startsWith("{")) {
                 val manifestJson = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
                 val urls = manifestJson.optJSONArray("urls")
                 val firstUrl = urls?.optString(0).orEmpty()
                 if (firstUrl.startsWith("http")) {
                     val mime = manifestJson.optString("mimeType").ifBlank { null }
-                    val qualityStr = dataObj.optString("audioQuality").ifBlank { requestedQuality.apiValue }
                     return StreamResolution(
                         streamUrl = firstUrl,
                         mimeType = mime,
@@ -217,6 +381,16 @@ class MonochromeHiFiClient(
                         instanceName = instanceName
                     )
                 }
+            } else if (trimmed.startsWith("<") && (manifestMime.contains("dash", true) || trimmed.contains("<MPD", true))) {
+                return StreamResolution(
+                    streamUrl = "",
+                    mimeType = "application/dash+xml",
+                    qualityLabel = mapQualityBadge(qualityStr),
+                    bitDepth = dataObj.optInt("bitDepth").takeIf { it > 0 } ?: 24,
+                    sampleRate = dataObj.optInt("sampleRate").takeIf { it > 0 } ?: 96000,
+                    instanceName = instanceName,
+                    dashManifestXml = trimmed
+                )
             }
         }
         return null

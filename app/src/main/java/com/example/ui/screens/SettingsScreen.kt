@@ -57,16 +57,22 @@ import com.example.model.InstanceStatus
 import com.example.model.ThemeMode
 import com.example.ui.components.AudioQualityBadge
 
+import androidx.compose.material.icons.filled.CloudDownload
+import com.example.viewmodel.CoreServicesState
+
 @Composable
 fun SettingsScreen(
     preferences: UserPreferences,
     instances: List<ApiInstance>,
+    coreServicesState: CoreServicesState,
     isPingingInstances: Boolean,
+    isSyncingGitHub: Boolean,
     onSelectQuality: (AudioQuality) -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
     onToggleAutoFailover: (Boolean) -> Unit,
     onToggleShowAudioBadges: (Boolean) -> Unit,
     onPingAllInstances: () -> Unit,
+    onSyncGitHubInstances: () -> Unit,
     onToggleInstance: (Long, Boolean) -> Unit,
     onAddCustomInstance: (String, String) -> Unit,
     onDeleteCustomInstance: (Long) -> Unit,
@@ -155,44 +161,95 @@ fun SettingsScreen(
         // Monochrome HiFi API Instances Section
         item {
             SettingsCard(
-                title = "HiFi API Instances",
-                subtitle = "Multi-instance failover nodes (INSTANCES.md)",
+                title = "API Instances & Services",
+                subtitle = "HiFi lossless proxies + built-in catalog & lyrics",
                 icon = Icons.Default.Dns
             ) {
+                // Core Services live telemetry
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        CoreServiceStatusChip(
+                            label = "Full Audio",
+                            online = coreServicesState.catalogOnline,
+                            latencyMs = coreServicesState.catalogLatencyMs
+                        )
+                        CoreServiceStatusChip(
+                            label = "LRCLIB Lyrics",
+                            online = coreServicesState.lyricsOnline,
+                            latencyMs = coreServicesState.lyricsLatencyMs
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     FilledTonalButton(
                         onClick = onPingAllInstances,
                         enabled = !isPingingInstances,
                         shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         modifier = Modifier
                             .weight(1f)
                             .testTag("ping_instances_button")
                     ) {
                         if (isPingingInstances) {
                             CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
+                                modifier = Modifier.size(15.dp),
                                 strokeWidth = 2.dp
                             )
                         } else {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                         }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (isPingingInstances) "Testing..." else "Ping All")
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(if (isPingingInstances) "Testing" else "Ping All", maxLines = 1)
+                    }
+
+                    OutlinedButton(
+                        onClick = onSyncGitHubInstances,
+                        enabled = !isSyncingGitHub,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("sync_github_instances_button")
+                    ) {
+                        if (isSyncingGitHub) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(15.dp))
+                        }
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Sync List", maxLines = 1)
                     }
 
                     OutlinedButton(
                         onClick = { showAddInstanceDialog = true },
                         shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(0.9f)
                             .testTag("add_custom_instance_button")
                     ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Custom Node")
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Custom", maxLines = 1)
                     }
                 }
 
@@ -208,7 +265,7 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Automatic Failover", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            text = "Rotate to healthy nodes or mirror catalog if a proxy drops",
+                            text = "Falls back to healthy HiFi nodes or Catalog Mirror when community proxies block requests",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -254,18 +311,20 @@ fun SettingsScreen(
                                     text = instance.name,
                                     style = MaterialTheme.typography.titleSmall,
                                     maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
                                 val statusLabel = when (instance.status) {
                                     InstanceStatus.ONLINE -> "${instance.latencyMs ?: 0}ms"
-                                    InstanceStatus.OFFLINE -> "OFFLINE"
+                                    InstanceStatus.OFFLINE -> instance.lastError ?: "OFFLINE"
                                     InstanceStatus.CHECKING -> "PING..."
                                     InstanceStatus.UNTESTED -> "READY"
                                 }
                                 Text(
                                     text = statusLabel,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = statusColor
+                                    color = statusColor,
+                                    maxLines = 1
                                 )
                             }
                             Text(
@@ -507,4 +566,43 @@ private fun AddCustomInstanceDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
+}
+
+@Composable
+private fun CoreServiceStatusChip(
+    label: String,
+    online: Boolean?,
+    latencyMs: Int?
+) {
+    val dotColor = when (online) {
+        true -> MaterialTheme.colorScheme.tertiary
+        false -> MaterialTheme.colorScheme.error
+        null -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val statusText = when (online) {
+        true -> "${latencyMs ?: 0}ms"
+        false -> "OFFLINE"
+        null -> "..."
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(dotColor)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            text = statusText,
+            style = MaterialTheme.typography.labelSmall,
+            color = dotColor
+        )
+    }
 }

@@ -404,7 +404,7 @@ class PlaybackManager(
         resolveJob = scope.launch {
             runCatching { repository.recordTrackPlayed(track) }
             val resolution = runCatching { repository.resolvePlayableStream(track) }.getOrNull()
-            if (resolution == null || resolution.streamUrl.isBlank()) {
+            if (resolution == null || (resolution.streamUrl.isBlank() && resolution.dashManifestXml.isNullOrBlank())) {
                 _state.update {
                     it.copy(
                         isResolvingStream = false,
@@ -414,6 +414,14 @@ class PlaybackManager(
                     )
                 }
                 return@launch
+            }
+
+            val playableUri: Uri = if (!resolution.dashManifestXml.isNullOrBlank()) {
+                val mpdFile = java.io.File(appContext.cacheDir, "monochrome_stream_${track.id.hashCode()}.mpd")
+                runCatching { mpdFile.writeText(resolution.dashManifestXml) }
+                Uri.fromFile(mpdFile)
+            } else {
+                Uri.parse(resolution.streamUrl)
             }
 
             val player = ensureFallbackPlayer()
@@ -428,10 +436,15 @@ class PlaybackManager(
 
             val mediaItem = MediaItem.Builder()
                 .setMediaId(track.id)
-                .setUri(resolution.streamUrl)
+                .setUri(playableUri)
                 .setMediaMetadata(metadata)
                 .apply {
-                    resolution.mimeType?.let { setMimeType(it) }
+                    val mime = resolution.mimeType
+                    if (!resolution.dashManifestXml.isNullOrBlank()) {
+                        setMimeType(androidx.media3.common.MimeTypes.APPLICATION_MPD)
+                    } else if (!mime.isNullOrBlank()) {
+                        setMimeType(mime)
+                    }
                 }
                 .build()
 

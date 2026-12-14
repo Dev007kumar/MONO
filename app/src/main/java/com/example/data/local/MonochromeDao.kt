@@ -112,8 +112,8 @@ interface ApiInstanceDao {
     @Query("UPDATE api_instances SET isEnabled = :enabled WHERE id = :id")
     suspend fun setEnabled(id: Long, enabled: Boolean)
 
-    @Query("UPDATE api_instances SET status = :status, latencyMs = :latencyMs WHERE id = :id")
-    suspend fun updateHealth(id: Long, status: String, latencyMs: Int?)
+    @Query("UPDATE api_instances SET status = :status, latencyMs = :latencyMs, lastError = :lastError WHERE id = :id")
+    suspend fun updateHealth(id: Long, status: String, latencyMs: Int?, lastError: String?)
 
     @Query("DELETE FROM api_instances WHERE id = :id AND isCustom = 1")
     suspend fun deleteCustom(id: Long)

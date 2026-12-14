@@ -55,6 +55,7 @@ enum class RepeatMode {
 }
 
 enum class TrackSource {
+    AUDIUS_FULL,
     HIFI_API,
     DEEZER_CATALOG,
     LOCAL_FILE
@@ -136,7 +137,8 @@ data class ApiInstance(
     val isCustom: Boolean = false,
     val latencyMs: Int? = null,
     val status: InstanceStatus = InstanceStatus.UNTESTED,
-    val priority: Int = 0
+    val priority: Int = 0,
+    val lastError: String? = null
 )
 
 data class LyricLine(
@@ -157,7 +159,9 @@ data class StreamResolution(
     val qualityLabel: String = "FLAC",
     val bitDepth: Int? = null,
     val sampleRate: Int? = null,
-    val instanceName: String = "Monochrome"
+    val instanceName: String = "Monochrome",
+    val dashManifestXml: String? = null,
+    val isPreviewOnly: Boolean = false
 )
 
 data class SearchResults(

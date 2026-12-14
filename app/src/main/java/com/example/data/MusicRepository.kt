@@ -11,6 +11,7 @@ import com.example.data.local.UserPreferences
 import com.example.data.local.UserPreferencesRepository
 import com.example.data.local.toDomain
 import com.example.data.local.toEntity
+import com.example.data.remote.AudiusFullTrackClient
 import com.example.data.remote.CatalogFallbackClient
 import com.example.data.remote.LrclibClient
 import com.example.data.remote.MonochromeHiFiClient
@@ -39,6 +40,7 @@ class MusicRepository(context: Context) {
     private val playlistDao = database.playlistDao()
     private val instanceDao = database.apiInstanceDao()
     private val preferencesRepo = UserPreferencesRepository(context)
+    private val audiusClient = AudiusFullTrackClient()
     private val hifiClient = MonochromeHiFiClient()
     private val catalogClient = CatalogFallbackClient()
     private val lrclibClient = LrclibClient()
@@ -70,7 +72,13 @@ class MusicRepository(context: Context) {
         }
     }
 
-    suspend fun fetchExploreFeed(genreId: Int = 0): ExploreFeed {
+    suspend fun fetchExploreFeed(genreId: Int = 0, genreLabel: String = "All"): ExploreFeed {
+        val instances = instanceDao.getAllInstances().map { it.toDomain() }
+        // Primary: live decentralized Audius full-length audio network (never 30s previews)
+        val audiusFeed = runCatching { audiusClient.fetchExploreFeed(instances, genreLabel) }.getOrNull()
+        if (audiusFeed != null && audiusFeed.trendingTracks.isNotEmpty()) {
+            return audiusFeed
+        }
         return catalogClient.fetchExploreFeed(genreId)
     }
 
@@ -81,34 +89,56 @@ class MusicRepository(context: Context) {
         val prefs = preferencesRepo.preferencesFlow.first()
         val instances = instanceDao.getAllInstances().map { it.toDomain() }
 
-        // Prefer HiFi community instances if any are enabled & responsive; seamlessly fall back to public catalog
-        val hifiResults = hifiClient.search(instances, trimmed, prefs.autoFailover)
-        if (hifiResults != null && hifiResults.tracks.isNotEmpty()) {
-            return hifiResults
+        // 1. Try any custom/official Monochrome HiFi nodes that are online
+        val hifiNodes = instances.filter { it.isEnabled && !audiusClient.isAudiusNode(it.baseUrl) }
+        if (hifiNodes.isNotEmpty()) {
+            val hifiResults = hifiClient.search(hifiNodes, trimmed, prefs.autoFailover)
+            if (hifiResults != null && hifiResults.tracks.isNotEmpty()) {
+                return hifiResults
+            }
         }
+
+        // 2. Primary full-length open network (Audius decentralized nodes)
+        val audiusResults = audiusClient.search(instances, trimmed)
+        if (audiusResults != null && (audiusResults.tracks.isNotEmpty() || audiusResults.albums.isNotEmpty())) {
+            return audiusResults
+        }
+
+        // 3. Last resort catalog fallback
         return catalogClient.search(trimmed)
     }
 
     suspend fun fetchAlbumDetail(albumId: String, source: TrackSource): Album? {
         val prefs = preferencesRepo.preferencesFlow.first()
         val instances = instanceDao.getAllInstances().map { it.toDomain() }
-        return if (source == TrackSource.HIFI_API || albumId.startsWith("hifi_album_")) {
-            hifiClient.fetchAlbum(instances, albumId, prefs.autoFailover)
-                ?: catalogClient.fetchAlbum(albumId)
-        } else {
-            catalogClient.fetchAlbum(albumId)
+        return when {
+            source == TrackSource.AUDIUS_FULL || albumId.startsWith("aud_pl_") -> {
+                audiusClient.fetchAlbumOrPlaylist(instances, albumId)
+            }
+            source == TrackSource.HIFI_API || albumId.startsWith("hifi_album_") -> {
+                val hifiNodes = instances.filter { !audiusClient.isAudiusNode(it.baseUrl) }
+                hifiClient.fetchAlbum(hifiNodes, albumId, prefs.autoFailover)
+                    ?: catalogClient.fetchAlbum(albumId)
+            }
+            else -> catalogClient.fetchAlbum(albumId)
         }
     }
 
     suspend fun fetchArtistTopTracks(artistId: String): List<Track> {
-        return catalogClient.fetchArtistTopTracks(artistId)
+        val instances = instanceDao.getAllInstances().map { it.toDomain() }
+        return if (artistId.startsWith("aud_user_")) {
+            audiusClient.fetchArtistTopTracks(instances, artistId)
+        } else {
+            catalogClient.fetchArtistTopTracks(artistId)
+        }
     }
 
     /**
-     * Resolves the highest-fidelity playable audio stream for a track:
-     * 1. Local SAF track -> direct content URI
-     * 2. Monochrome HiFi API multi-instance lossless FLAC / Hi-Res stream
-     * 3. Public catalog live stream fallback if community proxy nodes are currently unavailable
+     * Resolves a FULL-LENGTH playable audio stream for every track:
+     * 1. Local SAF track -> direct device URI
+     * 2. Audius Decentralized Node -> 100% full-length 320 kbps stream
+     * 3. Monochrome HiFi API custom/online node -> full-length FLAC / Hi-Res DASH
+     * 4. Cross-source full-length Audius match before ever touching a 30s preview
      */
     suspend fun resolvePlayableStream(track: Track): StreamResolution? {
         if (track.isLocal && !track.localUri.isNullOrBlank()) {
@@ -122,59 +152,78 @@ class MusicRepository(context: Context) {
         }
 
         val prefs = preferencesRepo.preferencesFlow.first()
-        val instances = instanceDao.getAllInstances().map { it.toDomain() }
+        val allInstances = instanceDao.getAllInstances().map { it.toDomain() }
+        val orderedInstances = allInstances
+            .filter { it.isEnabled }
+            .sortedBy {
+                when (it.status) {
+                    InstanceStatus.ONLINE -> 0
+                    InstanceStatus.UNTESTED, InstanceStatus.CHECKING -> 1
+                    InstanceStatus.OFFLINE -> 2
+                }
+            }
+        val hifiInstances = orderedInstances.filter { !audiusClient.isAudiusNode(it.baseUrl) }
 
-        // Direct HiFi track resolution
-        if (track.source == TrackSource.HIFI_API || track.id.startsWith("hifi_")) {
+        // 1. Direct Audius full-length track
+        if (track.source == TrackSource.AUDIUS_FULL || track.id.startsWith("aud_")) {
+            val audiusStream = audiusClient.resolveFullStream(orderedInstances, track.id)
+            if (audiusStream != null) return audiusStream
+        }
+
+        // 2. Direct Monochrome HiFi lossless track
+        if ((track.source == TrackSource.HIFI_API || track.id.startsWith("hifi_")) && hifiInstances.isNotEmpty()) {
             val hifiStream = hifiClient.resolveTrackStream(
-                instances = instances,
+                instances = hifiInstances,
                 rawTrackId = track.id,
                 quality = prefs.audioQuality,
                 autoFailover = prefs.autoFailover
             )
             if (hifiStream != null) return hifiStream
-        } else {
-            // Attempt upgrading catalog track to lossless FLAC via any verified online HiFi instance
-            val onlineInstances = instances.filter { it.isEnabled && it.status == InstanceStatus.ONLINE }
-            if (onlineInstances.isNotEmpty()) {
-                val matchedId = hifiClient.findFirstTrackId(
-                    instances = onlineInstances,
-                    title = track.title,
-                    artist = track.artist,
+        }
+
+        // 3. Upgrade any legacy/catalog track to a FULL-LENGTH HiFi or Audius stream
+        if (hifiInstances.any { it.status == InstanceStatus.ONLINE }) {
+            val matchedId = hifiClient.findFirstTrackId(
+                instances = hifiInstances,
+                title = track.title,
+                artist = track.artist,
+                autoFailover = prefs.autoFailover
+            )
+            if (matchedId != null) {
+                val fullHiFi = hifiClient.resolveTrackStream(
+                    instances = hifiInstances,
+                    rawTrackId = matchedId,
+                    quality = prefs.audioQuality,
                     autoFailover = prefs.autoFailover
                 )
-                if (matchedId != null) {
-                    val upgraded = hifiClient.resolveTrackStream(
-                        instances = onlineInstances,
-                        rawTrackId = matchedId,
-                        quality = prefs.audioQuality,
-                        autoFailover = prefs.autoFailover
-                    )
-                    if (upgraded != null) return upgraded
-                }
+                if (fullHiFi != null) return fullHiFi
             }
         }
 
-        // Fresh catalog stream URL (prevents expired tokens)
+        val fullAudiusMatch = audiusClient.findMatchingFullStream(orderedInstances, track.title, track.artist)
+        if (fullAudiusMatch != null) return fullAudiusMatch
+
+        // 4. Final fallback only if no full-length network stream matched
         if (track.id.startsWith("dz_")) {
             val fresh = catalogClient.resolveFreshStreamUrl(track.id) ?: track.streamUrl
             if (!fresh.isNullOrBlank()) {
                 return StreamResolution(
                     streamUrl = fresh,
-                    qualityLabel = "STREAM · MP3",
-                    instanceName = "Catalog Mirror"
+                    qualityLabel = "30s PREVIEW",
+                    instanceName = "Catalog Preview",
+                    isPreviewOnly = true
                 )
             }
         }
 
-        // Final fallback by title + artist lookup
         val fallbackUrl = track.streamUrl?.takeIf { it.startsWith("http") }
             ?: catalogClient.findMatchingStreamUrl(track.title, track.artist)
         return fallbackUrl?.let {
             StreamResolution(
                 streamUrl = it,
-                qualityLabel = "STREAM · MP3",
-                instanceName = "Catalog Mirror"
+                qualityLabel = "30s PREVIEW",
+                instanceName = "Catalog Preview",
+                isPreviewOnly = true
             )
         }
     }
@@ -296,19 +345,58 @@ class MusicRepository(context: Context) {
     suspend fun pingAllInstances() = coroutineScope {
         val instances = instanceDao.getAllInstances()
         instances.forEach {
-            instanceDao.updateHealth(it.id, InstanceStatus.CHECKING.name, it.latencyMs)
+            instanceDao.updateHealth(it.id, InstanceStatus.CHECKING.name, it.latencyMs, null)
         }
         instances.map { entity ->
             async {
-                val (ok, latency) = hifiClient.pingInstance(entity.baseUrl)
+                val result = hifiClient.pingInstance(entity.baseUrl)
                 instanceDao.updateHealth(
                     id = entity.id,
-                    status = if (ok) InstanceStatus.ONLINE.name else InstanceStatus.OFFLINE.name,
-                    latencyMs = latency
+                    status = if (result.isOnline) InstanceStatus.ONLINE.name else InstanceStatus.OFFLINE.name,
+                    latencyMs = result.latencyMs,
+                    lastError = result.errorReason
                 )
             }
         }.awaitAll()
     }
+
+    suspend fun syncInstancesFromGitHub(): Int {
+        // Pull live healthy decentralized Audius nodes first, plus Monochrome GitHub community nodes
+        val liveAudius = runCatching { audiusClient.fetchLiveDiscoveryNodes() }.getOrDefault(emptyList())
+        val githubNodes = runCatching { hifiClient.fetchCommunityInstancesFromGitHub() }.getOrDefault(emptyList())
+        val fetched = (liveAudius + githubNodes).distinctBy { it.second.trimEnd('/').lowercase() }
+        if (fetched.isEmpty()) return 0
+        val existing = instanceDao.getAllInstances()
+        val existingUrls = existing.map { it.baseUrl.trimEnd('/').lowercase() }.toSet()
+        var nextPriority = existing.size
+        var addedCount = 0
+        for ((name, url) in fetched) {
+            val normalized = url.trimEnd('/')
+            if (!existingUrls.contains(normalized.lowercase())) {
+                instanceDao.insert(
+                    ApiInstanceEntity(
+                        name = name,
+                        baseUrl = normalized,
+                        isEnabled = true,
+                        isCustom = true,
+                        status = InstanceStatus.UNTESTED.name,
+                        priority = nextPriority++
+                    )
+                )
+                addedCount++
+            }
+        }
+        return addedCount
+    }
+
+    suspend fun pingCoreServices(): Pair<com.example.data.remote.InstancePingResult, com.example.data.remote.InstancePingResult> =
+        coroutineScope {
+            val fullAudioJob = async {
+                hifiClient.pingCoreUrl("https://api.audius.co/v1/tracks/trending?limit=1&app_name=Monochrome")
+            }
+            val lyricsJob = async { hifiClient.pingCoreUrl("https://lrclib.net/api/search?q=daft") }
+            fullAudioJob.await() to lyricsJob.await()
+        }
 
     suspend fun setAudioQuality(quality: AudioQuality) = preferencesRepo.setAudioQuality(quality)
     suspend fun setThemeMode(mode: ThemeMode) = preferencesRepo.setThemeMode(mode)

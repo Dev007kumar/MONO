@@ -150,7 +150,7 @@ fun HomeScreen(
                                     )
                             )
                             Text(
-                                text = if (onlineCount > 0) "$onlineCount HiFi" else "Mirror",
+                                text = if (onlineCount > 0) "$onlineCount Online" else "Checking",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )

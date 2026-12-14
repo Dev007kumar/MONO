@@ -13,7 +13,7 @@ import com.example.model.InstanceStatus
         PlaylistTrackCrossRef::class,
         ApiInstanceEntity::class
     ],
-    version = 1,
+    version = 4,
     exportSchema = false
 )
 abstract class MonochromeDatabase : RoomDatabase() {
@@ -27,52 +27,44 @@ abstract class MonochromeDatabase : RoomDatabase() {
 
         val defaultInstances: List<ApiInstanceEntity> = listOf(
             ApiInstanceEntity(
-                name = "Monochrome Official",
-                baseUrl = "https://api.monochrome.tf",
+                name = "Audius Global Gateway",
+                baseUrl = "https://api.audius.co",
                 isEnabled = true,
                 isCustom = false,
                 status = InstanceStatus.UNTESTED.name,
                 priority = 0
             ),
             ApiInstanceEntity(
-                name = "HiFi Spotisaver One",
-                baseUrl = "https://hifi-one.spotisaver.net",
+                name = "Audius Node Primary",
+                baseUrl = "https://discoveryprovider.audius.co",
                 isEnabled = true,
                 isCustom = false,
                 status = InstanceStatus.UNTESTED.name,
                 priority = 1
             ),
             ApiInstanceEntity(
-                name = "HiFi Spotisaver Two",
-                baseUrl = "https://hifi-two.spotisaver.net",
+                name = "Audius Node Secondary",
+                baseUrl = "https://discoveryprovider2.audius.co",
                 isEnabled = true,
                 isCustom = false,
                 status = InstanceStatus.UNTESTED.name,
                 priority = 2
             ),
             ApiInstanceEntity(
-                name = "Triton Squid",
-                baseUrl = "https://triton.squid.wtf",
+                name = "Audius Node Tertiary",
+                baseUrl = "https://discoveryprovider3.audius.co",
                 isEnabled = true,
                 isCustom = false,
                 status = InstanceStatus.UNTESTED.name,
                 priority = 3
             ),
             ApiInstanceEntity(
-                name = "QQDL Hund",
-                baseUrl = "https://hund.qqdl.site",
+                name = "Monochrome Official",
+                baseUrl = "https://api.monochrome.st",
                 isEnabled = true,
                 isCustom = false,
                 status = InstanceStatus.UNTESTED.name,
                 priority = 4
-            ),
-            ApiInstanceEntity(
-                name = "QQDL Katze",
-                baseUrl = "https://katze.qqdl.site",
-                isEnabled = true,
-                isCustom = false,
-                status = InstanceStatus.UNTESTED.name,
-                priority = 5
             )
         )
 

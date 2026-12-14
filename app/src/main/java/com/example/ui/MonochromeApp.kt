@@ -115,7 +115,9 @@ fun MonochromeApp(viewModel: MonochromeViewModel) {
     val localTracks by viewModel.localTracks.collectAsStateWithLifecycle()
     val playlists by viewModel.playlists.collectAsStateWithLifecycle()
     val instances by viewModel.instances.collectAsStateWithLifecycle()
+    val coreServicesState by viewModel.coreServicesState.collectAsStateWithLifecycle()
     val isPingingInstances by viewModel.isPingingInstances.collectAsStateWithLifecycle()
+    val isSyncingGitHub by viewModel.isSyncingGitHub.collectAsStateWithLifecycle()
     val snackbarMessage by viewModel.snackbarMessage.collectAsStateWithLifecycle()
 
     val navController = rememberNavController()
@@ -356,12 +358,15 @@ fun MonochromeApp(viewModel: MonochromeViewModel) {
                                 SettingsScreen(
                                     preferences = preferences,
                                     instances = instances,
+                                    coreServicesState = coreServicesState,
                                     isPingingInstances = isPingingInstances,
+                                    isSyncingGitHub = isSyncingGitHub,
                                     onSelectQuality = viewModel::setAudioQuality,
                                     onSelectTheme = viewModel::setThemeMode,
                                     onToggleAutoFailover = viewModel::setAutoFailover,
                                     onToggleShowAudioBadges = viewModel::setShowAudioBadges,
                                     onPingAllInstances = viewModel::pingAllInstances,
+                                    onSyncGitHubInstances = viewModel::syncInstancesFromGitHub,
                                     onToggleInstance = viewModel::toggleInstance,
                                     onAddCustomInstance = viewModel::addCustomInstance,
                                     onDeleteCustomInstance = viewModel::deleteCustomInstance,

@@ -76,7 +76,8 @@ data class ApiInstanceEntity(
     val isCustom: Boolean = false,
     val latencyMs: Int? = null,
     val status: String = InstanceStatus.UNTESTED.name,
-    val priority: Int = 0
+    val priority: Int = 0,
+    val lastError: String? = null
 )
 
 data class PlaylistSummaryRow(
@@ -148,7 +149,8 @@ fun ApiInstanceEntity.toDomain(): ApiInstance = ApiInstance(
     isCustom = isCustom,
     latencyMs = latencyMs,
     status = runCatching { InstanceStatus.valueOf(status) }.getOrDefault(InstanceStatus.UNTESTED),
-    priority = priority
+    priority = priority,
+    lastError = lastError
 )
 
 fun ApiInstance.toEntity(): ApiInstanceEntity = ApiInstanceEntity(
@@ -159,5 +161,6 @@ fun ApiInstance.toEntity(): ApiInstanceEntity = ApiInstanceEntity(
     isCustom = isCustom,
     latencyMs = latencyMs,
     status = status.name,
-    priority = priority
+    priority = priority,
+    lastError = lastError
 )

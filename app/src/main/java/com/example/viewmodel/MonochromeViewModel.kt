@@ -73,6 +73,13 @@ data class ArtistDetailUiState(
     val topTracks: List<Track> = emptyList()
 )
 
+data class CoreServicesState(
+    val catalogOnline: Boolean? = null,
+    val catalogLatencyMs: Int? = null,
+    val lyricsOnline: Boolean? = null,
+    val lyricsLatencyMs: Int? = null
+)
+
 class MonochromeViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = MusicRepository(application)
     val playbackManager = PlaybackManager(application, repository)
@@ -115,6 +122,12 @@ class MonochromeViewModel(application: Application) : AndroidViewModel(applicati
     private val _isPingingInstances = MutableStateFlow(false)
     val isPingingInstances: StateFlow<Boolean> = _isPingingInstances.asStateFlow()
 
+    private val _isSyncingGitHub = MutableStateFlow(false)
+    val isSyncingGitHub: StateFlow<Boolean> = _isSyncingGitHub.asStateFlow()
+
+    private val _coreServicesState = MutableStateFlow(CoreServicesState())
+    val coreServicesState: StateFlow<CoreServicesState> = _coreServicesState.asStateFlow()
+
     private val _snackbarMessage = MutableStateFlow<String?>(null)
     val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
 
@@ -123,9 +136,10 @@ class MonochromeViewModel(application: Application) : AndroidViewModel(applicati
     init {
         viewModelScope.launch {
             repository.ensureDefaultInstancesSeeded()
-            // Run background health check so HiFi failover knows online nodes right away
+            // Run background health check so HiFi failover & core services know online nodes right away
             launch {
                 _isPingingInstances.value = true
+                runCatching { refreshCoreServices() }
                 runCatching { repository.pingAllInstances() }
                 _isPingingInstances.value = false
             }
@@ -136,7 +150,7 @@ class MonochromeViewModel(application: Application) : AndroidViewModel(applicati
     fun loadExplore(genre: GenreFilter = _exploreState.value.selectedGenre) {
         viewModelScope.launch {
             _exploreState.update { it.copy(selectedGenre = genre, isLoading = true, errorMessage = null) }
-            runCatching { repository.fetchExploreFeed(genre.id) }
+            runCatching { repository.fetchExploreFeed(genre.id, genre.label) }
                 .onSuccess { feed ->
                     if (feed.trendingTracks.isEmpty() && feed.featuredAlbums.isEmpty()) {
                         _exploreState.update {
@@ -239,10 +253,14 @@ class MonochromeViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             _artistDetailState.value = ArtistDetailUiState(artist = artist, isLoading = true)
             val tracks = runCatching {
-                if (artist.source == TrackSource.DEEZER_CATALOG || artist.id.startsWith("dz_artist_")) {
-                    repository.fetchArtistTopTracks(artist.id)
-                } else {
-                    repository.searchCatalog(artist.name).tracks
+                when {
+                    artist.source == TrackSource.AUDIUS_FULL || artist.id.startsWith("aud_user_") -> {
+                        repository.fetchArtistTopTracks(artist.id)
+                    }
+                    artist.source == TrackSource.DEEZER_CATALOG || artist.id.startsWith("dz_artist_") -> {
+                        repository.fetchArtistTopTracks(artist.id)
+                    }
+                    else -> repository.searchCatalog(artist.name).tracks
                 }
             }.getOrDefault(emptyList())
             _artistDetailState.value = ArtistDetailUiState(
@@ -349,10 +367,41 @@ class MonochromeViewModel(application: Application) : AndroidViewModel(applicati
         if (_isPingingInstances.value) return
         viewModelScope.launch {
             _isPingingInstances.value = true
+            runCatching { refreshCoreServices() }
             runCatching { repository.pingAllInstances() }
             _isPingingInstances.value = false
-            showMessage("Instance health check complete")
+            showMessage("Health check complete")
         }
+    }
+
+    fun syncInstancesFromGitHub() {
+        if (_isSyncingGitHub.value) return
+        viewModelScope.launch {
+            _isSyncingGitHub.value = true
+            val added = runCatching { repository.syncInstancesFromGitHub() }.getOrElse { -1 }
+            _isSyncingGitHub.value = false
+            when {
+                added > 0 -> {
+                    showMessage("Imported $added community node${if (added > 1) "s" else ""} from GitHub")
+                    pingAllInstances()
+                }
+                added == 0 -> {
+                    showMessage("Instances already up to date — pinging nodes")
+                    pingAllInstances()
+                }
+                else -> showMessage("Could not reach GitHub — check internet connection")
+            }
+        }
+    }
+
+    private suspend fun refreshCoreServices() {
+        val (catalog, lyrics) = repository.pingCoreServices()
+        _coreServicesState.value = CoreServicesState(
+            catalogOnline = catalog.isOnline,
+            catalogLatencyMs = catalog.latencyMs,
+            lyricsOnline = lyrics.isOnline,
+            lyricsLatencyMs = lyrics.latencyMs
+        )
     }
 
     fun addCustomInstance(name: String, baseUrl: String) {
