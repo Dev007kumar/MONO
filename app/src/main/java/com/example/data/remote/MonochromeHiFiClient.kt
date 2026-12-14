@@ -26,9 +26,9 @@ data class InstancePingResult(
 
 class MonochromeHiFiClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(7, TimeUnit.SECONDS)
-        .readTimeout(9, TimeUnit.SECONDS)
-        .callTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(25, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 ) {
@@ -272,28 +272,29 @@ class MonochromeHiFiClient(
         val candidates = if (autoFailover) enabled else enabled.take(1)
         val cleanId = rawTrackId.removePrefix("hifi_")
 
-        // Try requested quality first, then gracefully downgrade quality tier on the same HiFi node
-        // so full-length lossless/high tracks always resolve instead of falling back to 30s previews.
-        val qualityCascade = when (quality) {
-            AudioQuality.HI_RES_LOSSLESS -> listOf(
-                AudioQuality.HI_RES_LOSSLESS,
-                AudioQuality.LOSSLESS,
-                AudioQuality.HIGH
-            )
-            AudioQuality.LOSSLESS -> listOf(AudioQuality.LOSSLESS, AudioQuality.HIGH)
-            AudioQuality.HIGH -> listOf(AudioQuality.HIGH, AudioQuality.LOW)
-            AudioQuality.LOW -> listOf(AudioQuality.LOW)
+        val format = when (quality.apiValue) {
+            "HI_RES_LOSSLESS" -> "FLAC_HIRES"
+            "LOSSLESS" -> "FLAC"
+            "HIGH" -> "AACLC"
+            "LOW" -> "HEAACV1"
+            else -> "FLAC"
         }
 
         for (instance in candidates) {
             val base = instance.baseUrl.trim().trimEnd('/')
-            for (tier in qualityCascade) {
-                val json = executeJsonGet("$base/track/?id=$cleanId&quality=${tier.apiValue}")
-                    ?: break // Instance unreachable -> move to next instance immediately
-                val resolution = parseStreamManifest(json, instance.name, tier)
-                if (resolution != null && (resolution.streamUrl.startsWith("http") || !resolution.dashManifestXml.isNullOrBlank())) {
-                    return@withContext resolution
-                }
+
+            // 1) Newer endpoint (what the web app tries first)
+            executeJsonGet("$base/trackManifests/?id=$cleanId&quality=${quality.apiValue}&adaptive=false&formats=$format")
+                ?.let { parseTrackManifests(it, instance.name, quality) }
+                ?.let { return@withContext it }
+
+            // 2) Legacy endpoint
+            val json = executeJsonGet("$base/track/?id=$cleanId&quality=${quality.apiValue}") ?: continue
+            val resolution = parseStreamManifest(json, instance.name, quality)
+            if (resolution != null &&
+                (resolution.streamUrl.startsWith("http") || resolution.streamUrl.startsWith("data:"))
+            ) {
+                return@withContext resolution
             }
         }
         null
@@ -333,6 +334,63 @@ class MonochromeHiFiClient(
                 }
             }
         }.getOrNull()
+    }
+
+    private fun fetchText(url: String): String? {
+        val req = Request.Builder().url(url).header("User-Agent", browserUserAgent).get().build()
+        return runCatching {
+            httpClient.newCall(req).execute().use { if (it.isSuccessful) it.body?.string() else null }
+        }.getOrNull()
+    }
+
+    private fun parseTrackManifests(
+        root: JSONObject,
+        instanceName: String,
+        quality: AudioQuality
+    ): StreamResolution? {
+        val raw = root.optJSONObject("data")?.optJSONObject("data")
+            ?: root.optJSONObject("data") ?: root
+        val uri = raw.optJSONObject("attributes")?.optString("uri").orEmpty()
+        if (!uri.startsWith("http")) return null
+
+        val manifest = fetchText(uri) ?: return null
+        val trimmed = manifest.trim()
+        val hiRes = quality.apiValue == "HI_RES_LOSSLESS"
+        val lossless = hiRes || quality.apiValue == "LOSSLESS"
+        val bits = if (hiRes) 24 else if (lossless) 16 else null
+        val rate = if (hiRes) 96000 else if (lossless) 44100 else null
+
+        if (trimmed.startsWith("{")) {
+            val manifestJson = runCatching { JSONObject(trimmed) }.getOrNull()
+            val firstUrl = manifestJson?.optJSONArray("urls")?.optString(0).orEmpty()
+            if (firstUrl.startsWith("http")) {
+                return StreamResolution(
+                    streamUrl = firstUrl,
+                    mimeType = manifestJson?.optString("mimeType")?.ifBlank { null },
+                    qualityLabel = quality.shortBadge,
+                    bitDepth = bits,
+                    sampleRate = rate,
+                    instanceName = instanceName
+                )
+            }
+        }
+
+        if (trimmed.contains("<MPD", ignoreCase = true) || trimmed.startsWith("<")) {
+            val hasAbsoluteUrls = trimmed.contains("https://", ignoreCase = true) ||
+                trimmed.contains("http://", ignoreCase = true)
+            val b64 = Base64.encodeToString(trimmed.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+            return StreamResolution(
+                streamUrl = if (hasAbsoluteUrls) "data:application/dash+xml;base64,$b64" else uri,
+                mimeType = "application/dash+xml",
+                qualityLabel = quality.shortBadge,
+                bitDepth = bits,
+                sampleRate = rate,
+                instanceName = instanceName,
+                dashManifestXml = if (hasAbsoluteUrls) trimmed else null
+            )
+        }
+
+        return null
     }
 
     private fun parseStreamManifest(
@@ -382,8 +440,9 @@ class MonochromeHiFiClient(
                     )
                 }
             } else if (trimmed.startsWith("<") && (manifestMime.contains("dash", true) || trimmed.contains("<MPD", true))) {
+                val cleanB64 = manifestB64.replace("\n", "").replace("\r", "")
                 return StreamResolution(
-                    streamUrl = "",
+                    streamUrl = "data:application/dash+xml;base64,$cleanB64",
                     mimeType = "application/dash+xml",
                     qualityLabel = mapQualityBadge(qualityStr),
                     bitDepth = dataObj.optInt("bitDepth").takeIf { it > 0 } ?: 24,
