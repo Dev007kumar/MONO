@@ -1,0 +1,6 @@
+{
+  "name": "Monochrome",
+  "description": "Minimalist hi-fi lossless music player inspired by monochrome-music/monochrome, featuring multi-instance HiFi API failover, synchronized LRCLIB lyrics, playlists, and local audio playback.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
